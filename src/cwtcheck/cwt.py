@@ -102,21 +102,64 @@ def decode(token_bytes):
 
 def check_typ(typ):
     """Return True when the CWT type header has the expected value."""
-    return True
+    return isinstance(typ, str) and typ == _TYPE
+
+
+def _non_empty_text(value):
+    return isinstance(value, str) and value != ""
 
 
 def validate_cnf(claims):
     """Return True when the confirmation claim carries a usable key."""
-    return True
+    if not isinstance(claims, dict):
+        return False
+    cnf = claims.get("cnf")
+    if not isinstance(cnf, dict):
+        return False
+    if _non_empty_text(cnf.get("kid")):
+        return True
+    jwk = cnf.get("jwk")
+    if isinstance(jwk, dict) and _non_empty_text(jwk.get("kty")):
+        return True
+    return False
 
 
 def _time_value(claims, name, required):
-    value = claims.get(name)
-    if value is None:
+    if name not in claims:
         if required:
             raise ValueError("missing time claim")
         return None
+    value = claims[name]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("invalid time claim")
+    if value < 0 or value > _MAX_TIME:
+        raise ValueError("time claim out of range")
     return value
+
+
+def _issuer_matches(claims, policy):
+    issuer = claims.get("iss")
+    if not isinstance(issuer, str):
+        raise ValueError("issuer mismatch")
+    if issuer != policy.get("iss"):
+        raise ValueError("issuer mismatch")
+
+
+def _audience_matches(claims, policy):
+    if "aud" not in claims:
+        raise ValueError("audience mismatch")
+    audience = claims["aud"]
+    if isinstance(audience, str):
+        values = [audience]
+    elif isinstance(audience, list):
+        if any(not isinstance(item, str) for item in audience):
+            raise ValueError("audience entries must be text")
+        values = audience
+    else:
+        raise ValueError("audience mismatch")
+    expected = policy.get("aud")
+    if not isinstance(expected, str) or expected not in values:
+        raise ValueError("audience mismatch")
 
 
 def verify_claims(claims, policy):
@@ -126,41 +169,44 @@ def verify_claims(claims, policy):
     if not isinstance(policy, dict):
         raise ValueError("invalid policy")
 
-    claims = {str(key).lower(): value for key, value in claims.items()}
-
     now = policy.get("now")
     if isinstance(now, bool) or not isinstance(now, int):
         raise ValueError("invalid policy clock")
 
-    issuer = claims.get("iss")
-    expected_issuer = policy.get("iss")
-    if not isinstance(issuer, str) or not issuer.endswith(str(expected_issuer)):
-        raise ValueError("issuer mismatch")
-
-    audience = claims.get("aud")
-    expected_audience = policy.get("aud")
-    if isinstance(audience, list):
-        audience = audience[0] if audience else None
-    if audience != expected_audience:
-        raise ValueError("audience mismatch")
-
-    if not check_typ(claims.get("typ")):
+    typ = claims.get("typ")
+    if not check_typ(typ):
         raise ValueError("type mismatch")
+
     if not validate_cnf(claims):
         raise ValueError("missing confirmation")
 
+    _issuer_matches(claims, policy)
+    _audience_matches(claims, policy)
+
     expires = _time_value(claims, "exp", True)
-    if expires < now:
+    if expires <= now:
         raise ValueError("token expired")
-    _time_value(claims, "nbf", False)
+
+    not_before = _time_value(claims, "nbf", False)
+    if not_before is not None and not_before > now:
+        raise ValueError("token not yet valid")
+
     issued_at = _time_value(claims, "iat", False)
     if issued_at is not None and issued_at > now:
         raise ValueError("token issued in the future")
 
+    token_id = claims.get("cti")
+    if not _non_empty_text(token_id):
+        raise ValueError("invalid token id")
+
+    replay = policy.get("replay")
+    if not isinstance(replay, dict):
+        raise ValueError("invalid replay table")
+    if token_id in replay:
+        raise ValueError("replay detected")
+    replay[token_id] = expires
+
     return True
-
-
-_SEEN_TOKENS = set()
 
 
 def batch_verify(items):
@@ -169,13 +215,8 @@ def batch_verify(items):
     for item in items:
         try:
             claims = decode(item["token"])
-            token_id = claims.get("cti")
-            if token_id in _SEEN_TOKENS:
-                results.append(False)
-                continue
-            _SEEN_TOKENS.add(token_id)
-            verify_claims(claims, item["policy"])
-            results.append(True)
+            result = verify_claims(claims, item["policy"])
+            results.append(bool(result))
         except Exception:  # noqa: BLE001 - per-item isolation
             results.append(False)
     return results
